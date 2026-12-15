@@ -659,6 +659,14 @@ def is_chinese(lang: str) -> bool:
     return lang.startswith("zh") or lang in ("yue", "cmn", "chinese", "mandarin", "cantonese")
 
 
+def is_network_error(e: BaseException) -> bool:
+    """連線被切斷、逾時、DNS 等網路問題（通常一下子就好）。"""
+    names = " ".join(c.__name__ for c in type(e).__mro__)
+    return isinstance(e, (ConnectionError, TimeoutError)) or any(
+        k in names for k in ("Timeout", "ConnectError", "NetworkError", "ProtocolError",
+                             "TransportError", "RemoteDisconnected", "ConnectionError"))
+
+
 SESSION = 10 ** 9          # 這次執行都不再用（例如金鑰錯誤）
 DAILY_RETRY_SEC = 30 * 60  # 每日額度用完：每 30 分鐘自動再試一次
 
@@ -770,6 +778,7 @@ class GoogleProvider:
         self.checked: set[str] = set()
         self.bad_models: set[str] = set()  # 這把金鑰確認不能用的模型（找不到、已停用）
         self.corr_bad: set[str] = set()    # 只有自動校正不能用的模型
+        self._last_busy: dict[str, float] = {}  # 每個模型上次回應「暫時太忙」的時間
         self.corr_models: dict[str, str] = {}
         self.want_tier = {slot: model_tier(name) for slot, name in self.models.items()}
         self.notify = None  # Router 會設定，用來在字幕視窗顯示訊息
@@ -856,7 +865,8 @@ class GoogleProvider:
 
     def _chain(self, mode: str, corr: bool = False) -> list[tuple[str, str]]:
         """這一句要用的模型（第一個），和額度用完時可以改用的備用模型。"""
-        slots = ["accurate", "backup", "fast"] if mode == "accurate" else ["fast"]
+        # 準確：Pro → Flash → Flash-Lite；快速：Flash-Lite → Flash（只在額度用完或暫時異常時才往下）
+        slots = ["accurate", "backup", "fast"] if mode == "accurate" else ["fast", "backup"]
         chain: list[tuple[str, str]] = []
         for slot in slots:
             try:
@@ -928,6 +938,18 @@ class GoogleProvider:
             return False
         if code == 400 and self._lower_thinking(model):
             return True
+        if code in (500, 502, 503, 504) or "UNAVAILABLE" in msg or "overloaded" in msg.lower():
+            # Google 暫時太忙：先等一下用同一個模型再試；又失敗就暫時改用其他模型，不要馬上換到 Claude
+            now = time.time()
+            last = self._last_busy.get(model, 0.0)
+            self._last_busy[model] = now
+            if now - last > 15:
+                time.sleep(1.0)
+                return True
+            if len(chain) > 1:
+                self.model_block[model] = now + 20
+                return True
+            return False
         if (code == 429 or "RESOURCE_EXHAUSTED" in msg) and len(chain) > 1:
             # Google 的額度是每個模型分開算：Pro 用完就先改用 Flash，不用換到 Claude
             self.model_block[model] = time.time() + self.classify(e).block_sec
@@ -963,6 +985,7 @@ class GoogleProvider:
             prompt += h + "\n"
         prompt += "請依格式聽寫並翻譯這段錄音。"
 
+        net_retry = True
         for attempt in range(10):
             chain = self._chain(self.mode)
             slot, model = chain[0]
@@ -989,6 +1012,12 @@ class GoogleProvider:
                     continue
                 raise self.classify(e) from e
             except Exception as e:
+                # 網路斷一下（連線被切斷、逾時）：等一秒重試一次，不要馬上停用這把金鑰
+                if net_retry and is_network_error(e):
+                    net_retry = False
+                    on_update("", "")
+                    time.sleep(1.0)
+                    continue
                 raise self.classify(e) from e
 
         if text.strip().startswith("[無"):
@@ -1035,6 +1064,7 @@ class GoogleProvider:
         }
 
         resp = None
+        net_retry = True
         for attempt in range(10):
             chain = self._chain("accurate", corr=True)
             slot, model = chain[0]
@@ -1050,6 +1080,10 @@ class GoogleProvider:
                     continue
                 raise self.classify(e) from e
             except Exception as e:
+                if net_retry and is_network_error(e):
+                    net_retry = False
+                    time.sleep(1.0)
+                    continue
                 raise self.classify(e) from e
         if resp is None:
             return None
@@ -1081,9 +1115,9 @@ class GoogleProvider:
             if code == 400:
                 return ProviderError(f"Google 設定錯誤：{e.message or detail}"[:160], SESSION, detail)
             if code >= 500:
-                return ProviderError(f"Google 服務暫時異常（{code}）", 30)
+                return ProviderError(f"Google 服務暫時異常（{code}）", 15)
             return ProviderError(f"Google 錯誤 {code}：{e.message}"[:160], 30)
-        return ProviderError(f"連不上 Google（{type(e).__name__}）", 30)
+        return ProviderError(f"連不上 Google（{type(e).__name__}）", 15 if is_network_error(e) else 30)
 
 
 # ---- Claude：本機 Whisper 聽寫 → Claude 翻譯 ---------------------------------
@@ -1095,8 +1129,28 @@ class LocalWhisper:
         self.load_lock = threading.Lock()
         self.run_lock = threading.Lock()
         self.error: str | None = None
+        self.loading = False
+
+    def ready_model(self):
+        """字幕請求用：模型還在下載或載入時立刻回報，不排隊等（否則所有字幕都會卡住）。"""
+        if self.model is not None:
+            return self.model
+        if self.error:
+            raise ProviderError(self.error, SESSION)
+        if not self.loading:
+            self.loading = True
+            threading.Thread(target=self._bg_load, daemon=True).start()
+        # 不停用（block 0）：模型一載入好，下一句就能馬上用
+        raise ProviderError("本機語音模型還在下載或載入中，暫時不能用備援", 0)
+
+    def _bg_load(self):
+        try:
+            self.load()
+        except ProviderError:
+            pass
 
     def load(self):
+        self.loading = True
         with self.load_lock:
             if self.model is not None:
                 return self.model
@@ -1141,7 +1195,7 @@ class LocalWhisper:
 
     def transcribe(self, seg: Segment, prompt: str) -> tuple[str, str]:
         """回傳 (文字, 偵測到的語言)。"""
-        model = self.load()
+        model = self.ready_model()
         with self.run_lock:  # CPU 一次只跑一句
             language = self.detect(model, seg.audio16k)
             if is_chinese(language or "") and not re.search(r"[\u4e00-\u9fff]", prompt or ""):
@@ -1472,9 +1526,28 @@ class Router:
                     self.notify_error(f"{msg}，改用下一個")
                 self.notify(("errlog", f"[{p.label}] {e.message}\n{e.detail}"))
                 on_update("", "")  # 清掉失敗服務留下的半句
+        # 全部都失敗：如果有 Google 只是「暫時」停用（例如剛剛忙線），不要等，直接再試一次
+        now = time.time()
+        with self.lock:
+            retry = [p for p in self.providers
+                     if p.group == "google" and now < self.blocked_until[p.key] < now + 120]
+        for p in retry:
+            try:
+                out = p.process(seg, history, on_update)
+                with self.lock:
+                    self.blocked_until[p.key] = 0.0  # 又可以用了
+                return out
+            except ProviderError as e:
+                errors.append(e.message)
         if not errors:
             raise ProviderError("沒有可用的服務（請檢查 config.json 的金鑰）")
-        raise ProviderError("；".join(errors))
+        raise ProviderError("；".join(dict.fromkeys(errors)))
+
+    def recovering_soon(self, within: float = 120) -> bool:
+        """有服務只是暫時停用、很快就會恢復（例如忙線、每分鐘額度）。"""
+        now = time.time()
+        with self.lock:
+            return any(now < t < now + within for t in self.blocked_until.values())
 
     def run_google(self, fn):
         """自動校正用：用 Google 的金鑰（輪流）執行 fn(provider)；全部不能用就回傳 None。
@@ -1514,6 +1587,8 @@ class Pipeline:
         self.busy = 0
         self._busy_lock = threading.Lock()
         self._next_id = 0
+        self._last_skip_note = 0.0
+        self.closing = False
 
         # 自動校正用：每一句的狀態（pending／done／dropped）、錄音和初稿
         self.records: dict[int, dict] = {}
@@ -1547,20 +1622,40 @@ class Pipeline:
             self.records[line_id] = {"state": "pending"}
         with self._busy_lock:
             self.busy += 1
-        self.pool.submit(self._work, Segment(audio, rate), line_id, dt.datetime.now())
+        self.pool.submit(self._work, Segment(audio, rate), line_id, dt.datetime.now(), time.time())
 
     def _set_record(self, line_id: int, **kw) -> None:
         with self.rec_lock:
             if line_id in self.records:
                 self.records[line_id].update(kw)
 
-    def _work(self, seg: Segment, line_id: int, ts: dt.datetime) -> None:
+    def _work(self, seg: Segment, line_id: int, ts: dt.datetime, queued_at: float = 0.0) -> None:
         def on_update(orig: str, trans: str) -> None:
             self.ui_q.put(("line", line_id, orig, trans, False))
 
         ok = False
         try:
-            orig, trans = self.router.run(seg, list(self.history), on_update)
+            waited = time.time() - queued_at if queued_at else 0.0
+            if waited > float(self.cfg.get("max_queue_delay_sec", 20)):
+                # 處理速度跟不上（服務很慢或剛剛卡住）：略過太舊的句子，讓字幕追上現在
+                self.ui_q.put(("drop", line_id))
+                if time.time() - self._last_skip_note > 30:
+                    self._last_skip_note = time.time()
+                    self.ui_q.put(("notice", "處理速度跟不上，已略過幾句比較舊的，字幕會追上目前的內容"))
+                return
+            max_wait = float(self.cfg.get("max_queue_delay_sec", 20))
+            while True:
+                try:
+                    orig, trans = self.router.run(seg, list(self.history), on_update)
+                    break
+                except ProviderError:
+                    # 服務只是「暫時」不能用（忙線、每分鐘額度）：這句先等幾秒再試，不要直接丟掉
+                    loading = self.whisper.loading and self.whisper.model is None and not self.whisper.error
+                    if ((self.router.recovering_soon() or loading) and not self.closing
+                            and time.time() - (queued_at or time.time()) + 3 < max_wait):
+                        time.sleep(3)
+                        continue
+                    raise
             if not orig and not trans or is_hallucination(orig or trans):
                 self.ui_q.put(("drop", line_id))
                 return
@@ -1670,6 +1765,7 @@ class Pipeline:
 
     def flush(self) -> None:
         """結束時，把還沒寫進會議記錄的句子寫進去（不再校正）。"""
+        self.closing = True
         self._finalize(list(self.inflight))  # 正在校正的那幾句：用即時字幕的版本
         while True:
             batch = self._take_batch(force=True)
