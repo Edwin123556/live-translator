@@ -664,7 +664,8 @@ def wants_traditional(cfg: dict) -> bool:
 
 def is_chinese(lang: str) -> bool:
     lang = (lang or "").lower()
-    return lang.startswith("zh") or lang in ("yue", "cmn", "chinese", "mandarin", "cantonese")
+    return lang.startswith("zh") or lang in ("yue", "cmn", "chinese", "mandarin", "cantonese") or any(
+        w in lang for w in ("中文", "國語", "国语", "普通話", "普通话", "華語", "华语", "漢語", "汉语", "粵語", "粤语"))
 
 
 def is_network_error(e: BaseException) -> bool:
@@ -763,7 +764,7 @@ def parse_gemini(text: str, cfg: dict, subs_only: bool = False) -> tuple[str, st
     """
     t = text.lstrip()
     lang = ""
-    m = re.match(r"LANG\s*[:：]\s*([A-Za-z\-]+)[^\n]*(\n|$)", t)
+    m = re.match(r"LANG\s*[:：]\s*([^\s,，;；]+)[^\n]*(\n|$)", t)
     if m:
         lang = m.group(1).lower()
         t = t[m.end():]

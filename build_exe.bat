@@ -22,7 +22,7 @@ if errorlevel 1 (
     exit /b 1
 )
 "%BENV%\Scripts\pyinstaller.exe" --noconfirm --onefile --windowed --name TeamsTranslator ^
-    --collect-all faster_whisper --collect-binaries ctranslate2 ^
+    --collect-all faster_whisper --collect-binaries ctranslate2 --collect-data opencc ^
     live_translator.py
 if errorlevel 1 (
     echo [ERROR] Build failed.
