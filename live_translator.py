@@ -111,6 +111,8 @@ DEFAULT_CONFIG: dict = {
     "end_silence_sec": 0.8,      # 停頓多久算一句結束（太短會把句子切碎，辨識變差）
     "max_segment_sec": 10.0,     # 一句最長幾秒，超過就強制切
     "min_speech_sec": 0.35,      # 太短的聲音（咳嗽、雜音）不送出
+    "min_segment_sec": 4.0,      # 一句至少幾秒：講話中的小停頓不切開，減少請求次數（免費額度每分鐘次數有限）
+    "long_pause_sec": 1.5,       # 停頓超過這麼久，就算不到最短長度也送出
     "parallel_requests": 3,
 
     # ---- 字幕視窗 ----
@@ -441,6 +443,8 @@ class Segmenter:
         self.end_sil = float(cfg["end_silence_sec"])
         self.max_len = float(cfg["max_segment_sec"])
         self.min_speech = float(cfg["min_speech_sec"])
+        self.min_seg = float(cfg.get("min_segment_sec", 4.0))
+        self.long_pause = max(self.end_sil, float(cfg.get("long_pause_sec", 1.5)))
         self.on_segment = on_segment
 
         self.lock = threading.Lock()
@@ -452,6 +456,7 @@ class Segmenter:
         # 背景噪音：最近 10 秒裡較安靜的音量
         self.recent_db: collections.deque = collections.deque(maxlen=int(10 / self.fd))
         self.noise_db = -90.0
+        self.last_db = -100.0
         self._n = 0
 
     @staticmethod
@@ -461,7 +466,8 @@ class Segmenter:
 
     def threshold(self) -> float:
         # 背景噪音大時門檻跟著提高，但最多到 -30 dB，正常講話音量一定抓得到
-        return max(self.thr_db, min(self.noise_db + 12.0, -30.0))
+        floor = max(-60.0, min(self.thr_db, self.noise_db + 15.0))  # 整體很小聲時門檻跟著降低
+        return max(floor, min(self.noise_db + 12.0, -30.0))
 
     def feed(self, samples: np.ndarray) -> None:
         with self.lock:
@@ -488,6 +494,7 @@ class Segmenter:
             else:                                 # 變吵：慢慢上升（約每秒 3 dB）
                 self.noise_db += min(target - self.noise_db, 30 * self.fd)
 
+        self.last_db = db
         is_speech = db > self.threshold()
         if not self.speaking:
             if not is_speech:
@@ -504,7 +511,8 @@ class Segmenter:
         else:
             self.silence += self.fd
 
-        if self.silence >= self.end_sil:
+        spoken = len(self.frames) * self.fd - self.silence
+        if self.silence >= self.end_sil and (spoken >= self.min_seg or self.silence >= self.long_pause):
             self._finish()
         elif len(self.frames) * self.fd >= self.max_len:
             self._force_cut()
@@ -720,7 +728,35 @@ def parse_dual(text: str) -> tuple[str, str, bool]:
     return text.strip(), "", False
 
 
-def parse_gemini(text: str, cfg: dict) -> tuple[str, str, str, bool]:
+_BLOCK_NAMES = {"RECITATION": "內容有著作權", "SAFETY": "安全過濾", "PROHIBITED_CONTENT": "內容過濾",
+                "BLOCKLIST": "內容過濾", "SPII": "個人資料過濾", "OTHER": "其他原因"}
+
+
+def _blocked_reason(chunk) -> str:
+    """Google 擋掉回覆的原因（RECITATION＝內容有著作權、SAFETY＝安全過濾…）；沒擋就回傳空字串。"""
+    try:
+        pf = getattr(chunk, "prompt_feedback", None)
+        if pf is not None and getattr(pf, "block_reason", None):
+            return str(getattr(pf.block_reason, "name", pf.block_reason))
+        for c in getattr(chunk, "candidates", None) or []:
+            fr = getattr(c, "finish_reason", None)
+            name = str(getattr(fr, "name", fr or ""))
+            if name and name not in ("STOP", "MAX_TOKENS", "FINISH_REASON_UNSPECIFIED", "None"):
+                return name
+    except Exception:
+        pass
+    return ""
+
+
+def _chunk_text(chunk) -> str:
+    """取出文字（被擋掉的回覆沒有內容，不要讓它出錯）。"""
+    try:
+        return chunk.text or ""
+    except Exception:
+        return ""
+
+
+def parse_gemini(text: str, cfg: dict, subs_only: bool = False) -> tuple[str, str, str, bool]:
     """
     解析「LANG: xx / 原文 / === / 譯文」。
     回傳 (語言, 原文, 字幕, 是否完整)。中文：原文留空，字幕就是聽寫的中文（繁體）。
@@ -733,6 +769,9 @@ def parse_gemini(text: str, cfg: dict) -> tuple[str, str, str, bool]:
         t = t[m.end():]
     elif t.upper().startswith("LANG") and "\n" not in t:
         return "", "", "", False  # 語言標記還沒收完
+    if subs_only:  # 只有字幕，沒有原文
+        sub = t.strip()
+        return lang, "", to_traditional(sub) if wants_traditional(cfg) else sub, bool(sub)
     orig, trans, has_sep = parse_dual(t)
     if is_chinese(lang):
         return lang, "", to_traditional(orig) if wants_traditional(cfg) else orig, True
@@ -778,6 +817,10 @@ class GoogleProvider:
         self.checked: set[str] = set()
         self.bad_models: set[str] = set()  # 這把金鑰確認不能用的模型（找不到、已停用）
         self.corr_bad: set[str] = set()    # 只有自動校正不能用的模型
+        self.last_trouble = 0.0  # 上次遇到額度不足或忙線的時間
+        self.no_safety: set[str] = set()
+        self.stats: dict = {}
+        self.subs_only_until = 0.0  # 不接受安全過濾設定的模型
         self._last_busy: dict[str, float] = {}  # 每個模型上次回應「暫時太忙」的時間
         self.corr_models: dict[str, str] = {}
         self.want_tier = {slot: model_tier(name) for slot, name in self.models.items()}
@@ -829,7 +872,7 @@ class GoogleProvider:
             if self._model_names[1]:
                 return list(self._model_names[1])
         except Exception:
-            pass
+            self._model_names = (time.time() - 540, [])  # 1 分鐘後再查，不要每一句都卡在這裡
         return list(dict.fromkeys(FALLBACK_MODEL.values()))
 
     def _candidates(self, tier: str, bad: set | None = None) -> list[str]:
@@ -898,6 +941,11 @@ class GoogleProvider:
     def _config(self, model: str, **kw):
         from google.genai import types
 
+        if model not in self.no_safety:
+            kw.setdefault("safety_settings", [
+                types.SafetySetting(category=c, threshold="BLOCK_NONE") for c in (
+                    "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+                    "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")])
         config = types.GenerateContentConfig(**kw)
         t = self._thinking(model)
         if t:
@@ -918,6 +966,10 @@ class GoogleProvider:
         """自動處理常見錯誤；回傳 True 表示已經改好設定，可以重試。"""
         code = e.code or 0
         msg = f"{e.message or ''} {e.details}"
+        # 不接受安全過濾設定：拿掉再試
+        if code == 400 and re.search(r"safety|harm_?category|threshold", msg, re.I) and model not in self.no_safety:
+            self.no_safety.add(model)
+            return True
         # 思考程度不支援（例如 Pro 不支援 minimal）：先降低思考程度，不要誤判成模型不能用
         if code == 400 and "think" in msg.lower() and self._lower_thinking(model):
             return True
@@ -938,6 +990,8 @@ class GoogleProvider:
             return False
         if code == 400 and self._lower_thinking(model):
             return True
+        if code in (429, 500, 502, 503, 504) or "UNAVAILABLE" in msg or "RESOURCE_EXHAUSTED" in msg:
+            self.last_trouble = time.time()
         if code in (500, 502, 503, 504) or "UNAVAILABLE" in msg or "overloaded" in msg.lower():
             # Google 暫時太忙：先等一下用同一個模型再試；又失敗就暫時改用其他模型，不要馬上換到 Claude
             now = time.time()
@@ -956,9 +1010,16 @@ class GoogleProvider:
             return True
         return False
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, subs_only: bool = False) -> str:
         target = self.cfg["target_language"]
         forced = self.cfg.get("source_language")
+        if subs_only:
+            return translator_rules(self.cfg) + (
+                "\n\n你會收到一段錄音。不要逐字聽寫原文。輸出格式必須完全如下：\n"
+                "第 1 行：LANG: 錄音語言的 ISO 代碼（例如 en、ja、ko、zh）\n"
+                f"接著：這段錄音的{target}字幕（外語就翻譯成{target}；中文就用自己的話整理成通順的字幕，意思不變）\n"
+                "如果錄音裡沒有人聲、只有雜音或聽不清楚，只輸出：[無]"
+            )
         return translator_rules(self.cfg) + (
             "\n\n你會收到一段會議錄音。輸出格式必須完全如下：\n"
             "第 1 行：LANG: 錄音語言的 ISO 代碼（例如 en、ja、ko、zh）\n"
@@ -986,26 +1047,44 @@ class GoogleProvider:
         prompt += "請依格式聽寫並翻譯這段錄音。"
 
         net_retry = True
+        # True：不逐字聽寫，只輸出字幕（避開 Google 的著作權過濾）。被擋過之後 5 分鐘內都直接這樣做，省一次請求
+        subs_only = time.time() < self.subs_only_until
+        blocked = ""
         for attempt in range(10):
             chain = self._chain(self.mode)
             slot, model = chain[0]
-            config = self._config(model, system_instruction=self._system_prompt())
+            config = self._config(model, system_instruction=self._system_prompt(subs_only))
             text = ""
+            blocked = ""
             try:
                 stream = self.client().models.generate_content_stream(
                     model=model,
-                    contents=[types.Part.from_bytes(data=seg.wav, mime_type="audio/wav"), prompt],
+                    contents=[types.Part.from_bytes(data=seg.wav, mime_type="audio/wav"),
+                              prompt if not subs_only else (h + "\n" if h else "") + "請直接輸出這段錄音的字幕。"],
                     config=config,
                 )
                 for chunk in stream:
-                    piece = chunk.text or ""
+                    blocked = blocked or _blocked_reason(chunk)
+                    piece = _chunk_text(chunk)
                     if not piece:
                         continue
                     text += piece
                     if not text.lstrip().startswith("[無"):
-                        _lang, orig, sub, _ = parse_gemini(text, self.cfg)
+                        _lang, orig, sub, _ = parse_gemini(text, self.cfg, subs_only)
                         on_update(orig, sub)
                 self.last_model = model
+                if blocked and not subs_only:
+                    _lang, orig, sub, done = parse_gemini(text, self.cfg)
+                    if not (done and sub):
+                        # Google 不肯逐字輸出（新聞、影片常見：內容有著作權）→ 改成只要字幕
+                        subs_only = True
+                        if not self.subs_only_until and self.notify:
+                            self.notify(("notice", "Google 不肯逐字聽寫這段內容（可能有著作權），改成只顯示翻譯"))
+                        self.subs_only_until = time.time() + 300
+                        self.stats["blocked"] = self.stats.get("blocked", 0) + 1
+                        self.stats["last_blocked"] = blocked
+                        on_update("", "")
+                        continue
                 break
             except errors.APIError as e:
                 if not text and self._recover(e, slot, model, chain):
@@ -1022,9 +1101,12 @@ class GoogleProvider:
 
         if text.strip().startswith("[無"):
             return "", ""
-        lang, orig, sub, complete = parse_gemini(text, self.cfg)
+        lang, orig, sub, complete = parse_gemini(text, self.cfg, subs_only)
         if not complete and not sub:  # 格式不對時，至少把內容當字幕顯示
             orig, sub = "", orig
+        if not orig and not sub and blocked:
+            # 連只要字幕都被擋：讓使用者看到原因（不要默默沒有字幕），改用下一個服務
+            raise ProviderError(f"Google 拒絕輸出這句（{_BLOCK_NAMES.get(blocked, blocked)}）", 0)
         return orig, sub
 
     def correct(self, segs: list, drafts: list[str], context: str) -> list[dict] | None:
@@ -1130,6 +1212,12 @@ class LocalWhisper:
         self.run_lock = threading.Lock()
         self.error: str | None = None
         self.loading = False
+        self.beam = max(1, int(cfg.get("whisper_beam_size", 5)))
+        self.rtf: float | None = None
+        self.rtf_n = 0
+        self.slow_warned = False
+        self.waiting = 0
+        self._wait_lock = threading.Lock()
 
     def ready_model(self):
         """字幕請求用：模型還在下載或載入時立刻回報，不排隊等（否則所有字幕都會卡住）。"""
@@ -1196,21 +1284,53 @@ class LocalWhisper:
     def transcribe(self, seg: Segment, prompt: str) -> tuple[str, str]:
         """回傳 (文字, 偵測到的語言)。"""
         model = self.ready_model()
+        with self._wait_lock:
+            self.waiting += 1
         with self.run_lock:  # CPU 一次只跑一句
-            language = self.detect(model, seg.audio16k)
-            if is_chinese(language or "") and not re.search(r"[\u4e00-\u9fff]", prompt or ""):
-                prompt = ("以下是台灣的中文會議對話，可能中英夾雜。 " + (prompt or "")).strip()  # 避免英文提示詞把中文帶成英文
-            segments, info = model.transcribe(
-                seg.audio16k,
-                language=language,
-                initial_prompt=prompt or None,
-                beam_size=int(self.cfg.get("whisper_beam_size", 1)),
-                vad_filter=False,
-                condition_on_previous_text=False,
-                without_timestamps=True,
-            )
-            text = " ".join(s.text.strip() for s in segments).strip()
-            return text, (language or getattr(info, "language", "") or "")
+            with self._wait_lock:
+                self.waiting -= 1
+                backlog = self.waiting > 0  # 後面還有句子在等
+            return self._transcribe(model, seg, prompt, backlog)
+
+    def _transcribe(self, model, seg: Segment, prompt: str, backlog: bool) -> tuple[str, str]:
+        t0 = time.time()
+        beam = self.beam
+        if backlog and beam > 1:
+            beam = 1  # 後面還有句子在排隊：這句先用快速設定，字幕才不會越拖越晚
+        language = self.detect(model, seg.audio16k)
+        if is_chinese(language or "") and not re.search(r"[\u4e00-\u9fff]", prompt or ""):
+            prompt = ("以下是台灣的中文會議對話，可能中英夾雜。 " + (prompt or "")).strip()  # 避免英文提示詞把中文帶成英文
+        segments, info = model.transcribe(
+            seg.audio16k,
+            language=language,
+            initial_prompt=prompt or None,
+            beam_size=beam,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            without_timestamps=True,
+        )
+        text = " ".join(s.text.strip() for s in segments).strip()
+        self._measure(time.time() - t0, len(seg.audio16k) / 16000, beam)
+        return text, (language or getattr(info, "language", "") or "")
+
+    def _measure(self, spent: float, audio_sec: float, beam: int) -> None:
+        """量這台電腦跑 Whisper 的速度；跟不上講話速度就自動改用快速設定。"""
+        if audio_sec < 2:
+            return
+        rtf = spent / audio_sec  # 處理 1 秒錄音要幾秒
+        self.rtf = rtf if self.rtf is None else 0.6 * self.rtf + 0.4 * rtf
+        self.rtf_n += 1
+        if self.rtf_n < 2:
+            return
+        if self.beam > 1 and beam > 1 and self.rtf > 0.75:
+            self.beam = 1
+            self.rtf, self.rtf_n = None, 0
+            if self.notify:
+                self.notify("這台電腦跑本機語音辨識比較慢，已自動改用快速設定，字幕才跟得上")
+        elif beam == 1 and self.rtf > 0.9 and not self.slow_warned:
+            self.slow_warned = True
+            if self.notify:
+                self.notify("這台電腦跑本機語音辨識太慢，字幕會延遲；可以把 config.json 的 whisper_model 改成 small")
 
 
 def whisper_step(cfg: dict, whisper: "LocalWhisper", seg: Segment, history) -> tuple[str, str]:
@@ -1381,9 +1501,9 @@ class ClaudeProvider:
             msg = e.message or ""
             if "credit" in msg.lower() or "billing" in msg.lower():
                 return ProviderError("Claude 帳戶額度不足", SESSION)
-            return ProviderError(f"Claude 設定錯誤：{msg}"[:160], SESSION, str(e))
+            return ProviderError(f"Claude 錯誤：{msg}"[:160], 60, str(e))
         if isinstance(e, anthropic.APIStatusError):
-            return ProviderError(f"Claude 服務暫時異常（{e.status_code}）", 30)
+            return ProviderError(f"Claude 服務暫時異常（{e.status_code}）", 15)
         if isinstance(e, anthropic.APIConnectionError):
             return ProviderError("連不上 Claude，可能是網路或公司防火牆", 30)
         return ProviderError(f"Claude 錯誤：{type(e).__name__}: {e}"[:160], 30)
@@ -1543,6 +1663,14 @@ class Router:
             raise ProviderError("沒有可用的服務（請檢查 config.json 的金鑰）")
         raise ProviderError("；".join(dict.fromkeys(errors)))
 
+    def google_troubled(self, within: float = 90) -> bool:
+        """Google 最近有額度不足或忙線：這時先不要校正，把額度留給即時字幕。"""
+        now = time.time()
+        with self.lock:
+            blocked = any(p.group == "google" and now < self.blocked_until[p.key] for p in self.providers)
+        return blocked or any(p.group == "google" and now - getattr(p, "last_trouble", 0.0) < within
+                              for p in self.providers)
+
     def recovering_soon(self, within: float = 120) -> bool:
         """有服務只是暫時停用、很快就會恢復（例如忙線、每分鐘額度）。"""
         now = time.time()
@@ -1588,6 +1716,8 @@ class Pipeline:
         self._busy_lock = threading.Lock()
         self._next_id = 0
         self._last_skip_note = 0.0
+        self._last_corr_note = 0.0
+        self.stats = {"cut": 0, "shown": 0, "failed": 0, "empty": 0, "skipped": 0}
         self.closing = False
 
         # 自動校正用：每一句的狀態（pending／done／dropped）、錄音和初稿
@@ -1613,6 +1743,8 @@ class Pipeline:
 
     # 由切句執行緒呼叫
     def submit(self, audio: np.ndarray, rate: int) -> None:
+        self.stats["cut"] += 1
+        self.stats["last_cut"] = time.time()
         if self.paused.is_set():
             return
         line_id = self._next_id
@@ -1638,7 +1770,8 @@ class Pipeline:
             waited = time.time() - queued_at if queued_at else 0.0
             if waited > float(self.cfg.get("max_queue_delay_sec", 20)):
                 # 處理速度跟不上（服務很慢或剛剛卡住）：略過太舊的句子，讓字幕追上現在
-                self.ui_q.put(("drop", line_id))
+                self.ui_q.put(("fail", line_id, "處理跟不上，已略過"))
+                self.stats["skipped"] += 1
                 if time.time() - self._last_skip_note > 30:
                     self._last_skip_note = time.time()
                     self.ui_q.put(("notice", "處理速度跟不上，已略過幾句比較舊的，字幕會追上目前的內容"))
@@ -1657,15 +1790,19 @@ class Pipeline:
                         continue
                     raise
             if not orig and not trans or is_hallucination(orig or trans):
-                self.ui_q.put(("drop", line_id))
+                self.ui_q.put(("drop", line_id))  # 沒有人聲（只有音樂、雜音）
+                self.stats["empty"] += 1
                 return
+            self.stats["shown"] += 1
+            self.stats["last_shown"] = time.time()
             self.ui_q.put(("line", line_id, orig, trans, True))
             self.history.append((orig or trans, trans))
             self._set_record(line_id, state="done", seg=seg, orig=orig, trans=trans, ts=ts,
                              done_at=time.time())
             ok = True
         except ProviderError as e:
-            self.ui_q.put(("drop", line_id))
+            self.ui_q.put(("fail", line_id, e.message.split("；")[0][:40]))
+            self.stats["failed"] += 1
             self.ui_q.put(("error", e.message))
             self.ui_q.put(("errlog", f"{e.message}\n{e.detail}"))
         except Exception as e:
@@ -1730,8 +1867,16 @@ class Pipeline:
                 self.inflight = batch
                 try:
                     if self.cfg.get("auto_correct") and not self.paused.is_set():
-                        self.correcting = True
-                        self._correct(batch)
+                        if any(getattr(p, "subs_only_until", 0) > time.time() for p in self.router.providers):
+                            pass  # Google 不肯逐字聽寫這段內容：校正也會被擋，不浪費額度
+                        elif self.router.google_troubled():
+                            # Google 額度快用完或忙線：先不校正，避免連即時字幕都沒有額度
+                            if time.time() - self._last_corr_note > 120:
+                                self._last_corr_note = time.time()
+                                self.ui_q.put(("notice", "Google 忙線或額度不足，自動校正暫停，先確保即時字幕"))
+                        else:
+                            self.correcting = True
+                            self._correct(batch)
                 finally:
                     self.correcting = False
                     self._finalize(batch)  # 校正失敗也要寫進會議記錄
@@ -1974,6 +2119,11 @@ class Overlay:
                 elif kind == "drop":
                     if self.lines.pop(msg[1], None) is not None:
                         changed = True
+                elif kind == "fail":
+                    # 這句沒翻到：留一行灰色說明，讓人知道不是程式當掉
+                    if msg[1] in self.lines:
+                        self.lines[msg[1]].update(orig="", trans="", done=True, fail=msg[2])
+                        changed = True
                 elif kind == "error":
                     self.error_msg = msg[1]
                     self.error_until = time.time() + 8
@@ -2003,8 +2153,23 @@ class Overlay:
         t.configure(state="normal")
         t.delete("1.0", "end")
         show = self.show_orig.get()
-        lines = [v for v in self.lines.values() if v["orig"] or v["trans"]]
+        lines = []
+        for v in self.lines.values():
+            if v.get("fail"):
+                # 連續好幾句沒翻到時合成一行
+                if lines and lines[-1].get("fail"):
+                    lines[-1] = dict(lines[-1], n=lines[-1].get("n", 1) + 1, fail=v["fail"])
+                else:
+                    lines.append(dict(v, n=1))
+            elif v["orig"] or v["trans"]:
+                lines.append(v)
         for i, line in enumerate(lines):
+            if line.get("fail"):
+                n = line["n"]
+                t.insert("end", f"（{'這句' if n == 1 else f'{n} 句'}沒翻到：{line['fail']}）", "pending")
+                if i < len(lines) - 1:
+                    t.insert("end", "\n", "trans")
+                continue
             has_orig = show and line["orig"]
             if has_orig:
                 t.insert("end", line["orig"] + "\n", "orig")
@@ -2168,10 +2333,37 @@ class Overlay:
                 f"/{self.cfg.get('google_model_accurate')}, claude={self.cfg.get('claude_model')}, "
                 f"語言={self.cfg.get('source_language') or '自動'}\n目前狀態：{status}\n\n")
         body = "\n\n".join(self.error_history) or "（目前沒有錯誤）"
+        info += self._diagnostics() + "\n\n"
         self.root.clipboard_clear()
         self.root.clipboard_append(info + body)
         self.error_msg = "已複製錯誤訊息，可以直接貼上"
         self.error_until = time.time() + 3
+
+    def _diagnostics(self) -> str:
+        """「翻幾句就沒反應」時用來判斷卡在哪一步（不含金鑰）。"""
+        now = time.time()
+
+        def ago(t):
+            return f"{now - t:.0f} 秒前" if t else "從來沒有"
+
+        lines = ["診斷："]
+        a = self.audio
+        lines.append(f"- 最後收到聲音：{ago(getattr(a, 'last_audio', 0))}")
+        if a.seg is not None:
+            lines.append(f"- 目前音量 {a.seg.last_db:.0f} dB／判斷有人講話的門檻 {a.seg.threshold():.0f} dB"
+                         f"（背景 {a.seg.noise_db:.0f} dB）")
+        if self.pipeline:
+            st = self.pipeline.stats
+            lines.append(f"- 切出 {st['cut']} 句（最後一句 {ago(st.get('last_cut', 0))}）、顯示 {st['shown']} 句"
+                         f"（最後 {ago(st.get('last_shown', 0))}）、沒翻到 {st['failed']}、略過 {st['skipped']}、"
+                         f"沒有人聲 {st['empty']}、處理中 {self.pipeline.busy}")
+            for p in self.pipeline.router.providers:
+                if p.group == "google":
+                    gs = getattr(p, "stats", {})
+                    lines.append(f"- {p.label}：模型 {getattr(p, 'last_model', '') or '-'}，"
+                                 f"被 Google 擋掉 {gs.get('blocked', 0)} 次（{gs.get('last_blocked', '-')}），"
+                                 f"只顯示翻譯模式：{'是' if getattr(p, 'subs_only_until', 0) > now else '否'}")
+        return "\n".join(lines)
 
     def open_transcripts(self) -> None:
         TRANSCRIPT_DIR.mkdir(exist_ok=True)
@@ -2228,6 +2420,7 @@ class AudioController:
         self.device_name = ""
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.last_audio = 0.0
 
     def switch(self, hint: str) -> int:
         new = LoopbackCapture(hint, self.q)
@@ -2262,6 +2455,7 @@ class AudioController:
                     self.seg.flush()
                 continue
             last = time.time()
+            self.last_audio = last
             with self.lock:
                 seg = self.seg
                 capture = self.capture
