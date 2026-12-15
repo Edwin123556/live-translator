@@ -1,0 +1,16 @@
+# 你的金鑰和個人設定：絕對不要上傳
+config.json
+config.*.json
+config.broken-*.json
+# 會議記錄、錯誤紀錄
+transcripts/
+*.log
+# 環境、打包產物
+.venv/
+venv/
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+*.zip
