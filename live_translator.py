@@ -101,6 +101,7 @@ DEFAULT_CONFIG: dict = {
     "target_language": "繁體中文（台灣用語）",
     # 專有名詞、人名、產品名：辨識和翻譯都會參考
     "glossary": [],
+    "meeting_context": "",       # 會議背景，例如「SSD 市場規劃會議，講者是日本人，英文有日式口音」
 
     # ---- 錄音裝置 ----
     # 留空就用 Windows 預設播放裝置。也可以在字幕視窗按右鍵直接切換
@@ -113,6 +114,7 @@ DEFAULT_CONFIG: dict = {
     "min_speech_sec": 0.35,      # 太短的聲音（咳嗽、雜音）不送出
     "min_segment_sec": 4.0,      # 一句至少幾秒：講話中的小停頓不切開，減少請求次數（免費額度每分鐘次數有限）
     "long_pause_sec": 1.5,       # 停頓超過這麼久，就算不到最短長度也送出
+    "segment_style": "quality",  # quality＝長句（一句約 7～15 秒，前後文完整、比較準，字幕晚幾秒）；fast＝短句（比較即時）
     "parallel_requests": 3,
 
     # ---- 字幕視窗 ----
@@ -439,12 +441,10 @@ class Segmenter:
         self.rate = rate
         self.frame_len = max(1, int(rate * self.FRAME_SEC))
         self.fd = self.frame_len / rate
+        self.cfg = cfg
         self.thr_db = float(cfg["vad_threshold_db"])
-        self.end_sil = float(cfg["end_silence_sec"])
-        self.max_len = float(cfg["max_segment_sec"])
         self.min_speech = float(cfg["min_speech_sec"])
-        self.min_seg = float(cfg.get("min_segment_sec", 4.0))
-        self.long_pause = max(self.end_sil, float(cfg.get("long_pause_sec", 1.5)))
+        self.apply_style()
         self.on_segment = on_segment
 
         self.lock = threading.Lock()
@@ -458,6 +458,19 @@ class Segmenter:
         self.noise_db = -90.0
         self.last_db = -100.0
         self._n = 0
+
+    def apply_style(self) -> None:
+        """依「長句／短句」設定決定一句切多長（右鍵選單切換後，下一句就生效）。"""
+        cfg = self.cfg
+        self.end_sil = float(cfg["end_silence_sec"])
+        self.max_len = float(cfg["max_segment_sec"])
+        self.min_seg = float(cfg.get("min_segment_sec", 4.0))
+        self.long_pause = max(self.end_sil, float(cfg.get("long_pause_sec", 1.5)))
+        if cfg.get("segment_style", "quality") == "quality":
+            # 長句：一次給模型完整的一兩句話，聽寫和翻譯都比較準，請求次數也比較少
+            self.max_len = max(self.max_len, 15.0)
+            self.min_seg = max(self.min_seg, 7.0)
+            self.long_pause = max(self.long_pause, 2.0)
 
     @staticmethod
     def _db(f: np.ndarray) -> float:
@@ -692,7 +705,23 @@ def translator_rules(cfg: dict) -> str:
     ]
     if cfg.get("glossary"):
         lines.append("專有名詞（照這個寫法）：" + "、".join(cfg["glossary"]))
+    lines += context_rules(cfg)
     return "\n".join(lines)
+
+
+def context_rules(cfg: dict) -> list[str]:
+    """會議背景：讓模型在聽不清楚（口音、雜音）時，往這個主題的用語去判斷。"""
+    ctx = str(cfg.get("meeting_context") or "").strip()
+    if not ctx:
+        return []
+    return [
+        f"會議背景：{ctx[:600]}",
+        "- 這是背景資料，不是要翻譯的內容，不要把它輸出。",
+        "- 講者可能有口音或發音不標準。聽不清楚、或聽起來像不合理的詞時，"
+        "優先判斷成這個主題常用的專業術語、產品名、公司名和縮寫，再依上下文選最合理的意思。",
+        "- 專業術語用台灣業界習慣的說法；業界通常直接講英文的縮寫和術語就保留英文。",
+        "- 數字、年份、百分比、金額、單位要特別仔細聽，照實寫出來，不要省略。",
+    ]
 
 
 def history_text(history: list[tuple[str, str]]) -> str:
@@ -818,7 +847,8 @@ class GoogleProvider:
         self.checked: set[str] = set()
         self.bad_models: set[str] = set()  # 這把金鑰確認不能用的模型（找不到、已停用）
         self.corr_bad: set[str] = set()    # 只有自動校正不能用的模型
-        self.last_trouble = 0.0  # 上次遇到額度不足或忙線的時間
+        self.quota_at: dict[str, float] = {}     # 每個模型上次回報額度用完的時間
+        self.quota_block: dict[str, float] = {}  # 每個模型上次因為額度暫停了多久
         self.no_safety: set[str] = set()
         self.stats: dict = {}
         self.subs_only_until = 0.0  # 不接受安全過濾設定的模型
@@ -991,8 +1021,6 @@ class GoogleProvider:
             return False
         if code == 400 and self._lower_thinking(model):
             return True
-        if code in (429, 500, 502, 503, 504) or "UNAVAILABLE" in msg or "RESOURCE_EXHAUSTED" in msg:
-            self.last_trouble = time.time()
         if code in (500, 502, 503, 504) or "UNAVAILABLE" in msg or "overloaded" in msg.lower():
             # Google 暫時太忙：先等一下用同一個模型再試；又失敗就暫時改用其他模型，不要馬上換到 Claude
             now = time.time()
@@ -1005,11 +1033,34 @@ class GoogleProvider:
                 self.model_block[model] = now + 20
                 return True
             return False
-        if (code == 429 or "RESOURCE_EXHAUSTED" in msg) and len(chain) > 1:
-            # Google 的額度是每個模型分開算：Pro 用完就先改用 Flash，不用換到 Claude
-            self.model_block[model] = time.time() + self.classify(e).block_sec
-            return True
+        if code == 429 or "RESOURCE_EXHAUSTED" in msg:
+            now = time.time()
+            block = self.classify(e).block_sec
+            prev = self.quota_block.get(model, 0.0)
+            if re.search(r"limit\W{1,3}0\b", msg):
+                block = max(block, 6 * 3600)  # 這把金鑰對這個模型完全沒有額度（常見：免費方案沒有 Pro）
+            elif prev and now - self.quota_at.get(model, 0.0) < prev + 120:
+                block = max(block, min(prev * 2, 1800))  # 一恢復又用完：暫停久一點，不要每分鐘都白試一次
+            self.quota_at[model] = now
+            self.quota_block[model] = block
+            self.stats["quota"] = self.stats.get("quota", 0) + 1
+            self.stats["last_quota"] = model
+            if len(chain) > 1:
+                # Google 的額度是每個模型分開算：Pro 用完就先改用 Flash，不用換到 Claude
+                self.model_block[model] = now + block
+                return True
         return False
+
+    def corr_headroom(self) -> bool:
+        """自動校正會不會搶走即時字幕的額度。
+        只有「即時字幕只剩最後一個模型可用，而且最近才有模型額度用完」時才需要暫停校正；
+        例如 Pro 沒額度、但 Flash 正常，校正就照常用 Flash。"""
+        try:
+            usable = self._chain(self.mode)
+        except ProviderError:
+            return False
+        now = time.time()
+        return len(usable) >= 2 or not any(now - t < 120 for t in self.quota_at.values())
 
     def _system_prompt(self, subs_only: bool = False) -> str:
         target = self.cfg["target_language"]
@@ -1127,6 +1178,8 @@ class GoogleProvider:
         )
         if self.cfg.get("glossary"):
             system += "\n專有名詞（照這個寫法）：" + "、".join(self.cfg["glossary"])
+        if context_rules(self.cfg):
+            system += "\n" + "\n".join(context_rules(self.cfg))
         contents: list = []
         for i, seg in enumerate(segs, 1):
             contents += [f"片段 {i}：", types.Part.from_bytes(data=seg.wav, mime_type="audio/wav")]
@@ -1664,13 +1717,12 @@ class Router:
             raise ProviderError("沒有可用的服務（請檢查 config.json 的金鑰）")
         raise ProviderError("；".join(dict.fromkeys(errors)))
 
-    def google_troubled(self, within: float = 90) -> bool:
-        """Google 最近有額度不足或忙線：這時先不要校正，把額度留給即時字幕。"""
+    def correction_ok(self) -> bool:
+        """現在可以校正嗎：至少有一把 Google 金鑰可用，而且校正不會搶走即時字幕的額度。"""
         now = time.time()
         with self.lock:
-            blocked = any(p.group == "google" and now < self.blocked_until[p.key] for p in self.providers)
-        return blocked or any(p.group == "google" and now - getattr(p, "last_trouble", 0.0) < within
-                              for p in self.providers)
+            ready = [p for p in self.providers if p.group == "google" and now >= self.blocked_until[p.key]]
+        return any(p.corr_headroom() for p in ready if self.corr_blocked.get(p.key, 0) <= now)
 
     def recovering_soon(self, within: float = 120) -> bool:
         """有服務只是暫時停用、很快就會恢復（例如忙線、每分鐘額度）。"""
@@ -1718,7 +1770,8 @@ class Pipeline:
         self._next_id = 0
         self._last_skip_note = 0.0
         self._last_corr_note = 0.0
-        self.stats = {"cut": 0, "shown": 0, "failed": 0, "empty": 0, "skipped": 0}
+        self.stats = {"cut": 0, "shown": 0, "failed": 0, "empty": 0, "skipped": 0,
+                      "corr_done": 0, "corr_skipped": 0, "corr_failed": 0}
         self.closing = False
 
         # 自動校正用：每一句的狀態（pending／done／dropped）、錄音和初稿
@@ -1840,8 +1893,12 @@ class Pipeline:
                     del self.records[self.cursor]
                     self.cursor += 1
                 return []
-            if not force and len(batch) < 3 and time.time() - batch[0][1]["done_at"] < 5:
-                return []  # 再等等，湊幾句一起校正，前後文比較完整
+            # 再等等，湊幾句一起校正：前後文比較完整，請求次數也比較少（每分鐘額度有限）
+            audio_sec = sum(len(r["seg"].audio16k) for _, r in batch) / 16000
+            patience = 14 if self.cfg.get("segment_style", "quality") == "quality" else 5
+            if (not force and len(batch) < 3 and audio_sec < 18
+                    and time.time() - batch[0][1]["done_at"] < patience):
+                return []
             last = batch[-1][0]
             for k in [k for k in self.records if self.cursor <= k <= last]:
                 del self.records[k]
@@ -1870,11 +1927,12 @@ class Pipeline:
                     if self.cfg.get("auto_correct") and not self.paused.is_set():
                         if any(getattr(p, "subs_only_until", 0) > time.time() for p in self.router.providers):
                             pass  # Google 不肯逐字聽寫這段內容：校正也會被擋，不浪費額度
-                        elif self.router.google_troubled():
-                            # Google 額度快用完或忙線：先不校正，避免連即時字幕都沒有額度
-                            if time.time() - self._last_corr_note > 120:
+                        elif not self.router.correction_ok():
+                            # 即時字幕只剩最後一個模型有額度：這幾句先不校正，額度恢復後自動繼續
+                            self.stats["corr_skipped"] += len(batch)
+                            if time.time() - self._last_corr_note > 300:
                                 self._last_corr_note = time.time()
-                                self.ui_q.put(("notice", "Google 忙線或額度不足，自動校正暫停，先確保即時字幕"))
+                                self.ui_q.put(("notice", "Google 額度吃緊，這幾句先不校正（額度恢復後自動繼續）"))
                         else:
                             self.correcting = True
                             self._correct(batch)
@@ -1893,7 +1951,9 @@ class Pipeline:
         context = "\n".join(self.final_context)
         items = self.router.run_google(lambda p: p.correct(segs, drafts, context))
         if not items:
+            self.stats["corr_failed"] += len(batch)
             return  # 沒有 Google 可用或結果對不上：保留即時字幕
+        self.stats["corr_done"] += len(batch)
         trad = wants_traditional(self.cfg)
         for (lid, r), it in zip(batch, items):
             text = (it.get("text") or "").strip()
@@ -2084,6 +2144,10 @@ class Overlay:
         self.correct_var = tk.BooleanVar(value=bool(cfg.get("auto_correct")))
         m.add_checkbutton(label="自動校正（幾秒後修正字幕，多用約 3～4 成額度）", variable=self.correct_var,
                           command=lambda: self.cfg.__setitem__("auto_correct", bool(self.correct_var.get())))
+        self.long_var = tk.BooleanVar(value=cfg.get("segment_style", "quality") == "quality")
+        m.add_checkbutton(label="長句模式（一次聽完整的一兩句，比較準，字幕晚幾秒）", variable=self.long_var,
+                          command=self.set_segment_style)
+        m.add_command(label="會議背景…（主題、講者口音，讓翻譯更準）", command=self.edit_context)
         m.add_separator()
         m.add_checkbutton(label="顯示原文（雙擊視窗切換）", variable=self.show_orig, command=self.render)
         m.add_command(label="字體放大", command=lambda: self.font_step(2))
@@ -2241,6 +2305,49 @@ class Overlay:
             dm.add_radiobutton(label=name, value=name, variable=self.device_var,
                                command=lambda n=name: self.select_device(n))
 
+    def set_segment_style(self) -> None:
+        self.cfg["segment_style"] = "quality" if self.long_var.get() else "fast"
+        seg = self.audio.seg
+        if seg is not None:
+            seg.apply_style()  # 下一句就生效
+        self._flash("長句模式（比較準）" if self.long_var.get() else "短句模式（比較即時）")
+
+    def edit_context(self) -> None:
+        """輸入這場會議的背景；下一句就生效，也會存進 config.json。"""
+        import tkinter as tk
+
+        win = tk.Toplevel(self.root)
+        win.title("會議背景")
+        win.attributes("-topmost", True)
+        tk.Label(win, justify="left", anchor="w", padx=12, pady=8, text=(
+            "寫一兩句這場會議在講什麼，聽不清楚時程式會往這個主題去判斷。\n"
+            "例如：SSD 市場規劃會議。講者是日本人，英文有日式口音。\n"
+            "　　　會提到 NAND、TLC、QLC、PCIe、enterprise SSD、出貨量、ASP、各家廠商。\n"
+            "可以寫：主題、講者是哪國人、常出現的產品名／公司名／縮寫。")).pack(fill="x")
+        box = tk.Text(win, width=64, height=5, wrap="word", font=("Microsoft JhengHei UI", 11))
+        box.pack(padx=12, fill="both", expand=True)
+        box.insert("1.0", str(self.cfg.get("meeting_context") or ""))
+        box.focus_set()
+
+        def done(text=None):
+            value = box.get("1.0", "end").strip() if text is None else text
+            self.cfg["meeting_context"] = " ".join(value.split())
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+            win.destroy()
+            self._flash("會議背景已套用，下一句開始生效" if self.cfg["meeting_context"] else "已清除會議背景")
+
+        row = tk.Frame(win)
+        row.pack(pady=8)
+        tk.Button(row, text="確定", width=10, command=done).pack(side="left", padx=4)
+        tk.Button(row, text="清除", width=10, command=lambda: done("")).pack(side="left", padx=4)
+        tk.Button(row, text="取消", width=10, command=win.destroy).pack(side="left", padx=4)
+        self._context_win = win
+        self._context_box = box
+        self._context_done = done
+
     def _flash(self, msg: str) -> None:
         self.error_msg = msg
         self.error_until = time.time() + 3
@@ -2355,6 +2462,10 @@ class Overlay:
                          f"（背景 {a.seg.noise_db:.0f} dB）")
         if self.pipeline:
             st = self.pipeline.stats
+            lines.append(f"- 自動校正：{'開' if self.cfg.get('auto_correct') else '關'}，已校正 {st['corr_done']} 句、"
+                         f"因額度吃緊略過 {st['corr_skipped']} 句、失敗 {st['corr_failed']} 句；"
+                         f"{'長句' if self.cfg.get('segment_style', 'quality') == 'quality' else '短句'}模式；"
+                         f"會議背景：{'已設定' if self.cfg.get('meeting_context') else '未設定'}")
             lines.append(f"- 切出 {st['cut']} 句（最後一句 {ago(st.get('last_cut', 0))}）、顯示 {st['shown']} 句"
                          f"（最後 {ago(st.get('last_shown', 0))}）、沒翻到 {st['failed']}、略過 {st['skipped']}、"
                          f"沒有人聲 {st['empty']}、處理中 {self.pipeline.busy}")
@@ -2362,6 +2473,7 @@ class Overlay:
                 if p.group == "google":
                     gs = getattr(p, "stats", {})
                     lines.append(f"- {p.label}：模型 {getattr(p, 'last_model', '') or '-'}，"
+                                 f"額度用完 {gs.get('quota', 0)} 次（最近：{gs.get('last_quota', '-')}），"
                                  f"被 Google 擋掉 {gs.get('blocked', 0)} 次（{gs.get('last_blocked', '-')}），"
                                  f"只顯示翻譯模式：{'是' if getattr(p, 'subs_only_until', 0) > now else '否'}")
         return "\n".join(lines)
